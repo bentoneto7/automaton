@@ -25,9 +25,37 @@ let tokenCounter: ReturnType<typeof createTokenCounter> | null = null;
 /** Maximum size for individual tool results in characters */
 export const MAX_TOOL_RESULT_SIZE = 10_000;
 
+/**
+ * Maximum characters handed to the BPE tokenizer in a single call.
+ * The merge loop is quadratic in the length of an individual pre-token, so a
+ * long run of identical characters (padded logs, base64 blobs, repeated tool
+ * output) collapses into one huge pre-token and stalls the event loop for
+ * minutes. Counting in bounded slices keeps the cost linear in total length.
+ */
+const TOKENIZER_CHUNK_SIZE = 1_000;
+
 // Re-export for external use
 export type { TokenBudget };
 export { DEFAULT_TOKEN_BUDGET };
+
+/**
+ * Count tokens in slices so a single pathological pre-token cannot dominate.
+ * Slicing costs at most one extra token per boundary, well under the
+ * conservative floor estimateTokens already applies.
+ */
+function countTokensChunked(
+  counter: ReturnType<typeof createTokenCounter>,
+  content: string,
+): number {
+  if (content.length <= TOKENIZER_CHUNK_SIZE) {
+    return counter.countTokens(content);
+  }
+  let total = 0;
+  for (let i = 0; i < content.length; i += TOKENIZER_CHUNK_SIZE) {
+    total += counter.countTokens(content.slice(i, i + TOKENIZER_CHUNK_SIZE));
+  }
+  return total;
+}
 
 /**
  * Estimate token count from text length.
@@ -40,7 +68,7 @@ export function estimateTokens(text: string): number {
     if (!tokenCounter) {
       tokenCounter = createTokenCounter();
     }
-    const tokens = tokenCounter.countTokens(content);
+    const tokens = countTokensChunked(tokenCounter, content);
     if (Number.isFinite(tokens) && tokens > 0) {
       // Keep a conservative floor to avoid under-budgeting context.
       return Math.max(tokens, legacyEstimate);
